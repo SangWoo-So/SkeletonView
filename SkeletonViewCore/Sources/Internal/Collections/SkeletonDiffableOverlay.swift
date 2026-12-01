@@ -33,6 +33,53 @@ struct SkeletonCellRegistration {
     var cellIdentifierForRowAt: ((IndexPath) -> ReusableCellIdentifier)?
     /// Table views only: called on each skeleton cell before it's skeletonized
     var prepareCellForSkeleton: ((UITableViewCell, IndexPath) -> Void)?
+    /// Collection views only: builds the layout of the overlay from the original one. `nil`: the layout is copied
+    var makeOverlayLayout: ((UICollectionViewLayout) -> UICollectionViewLayout?)?
+    /// Collection views only: called on each skeleton cell before it's skeletonized
+    var prepareCollectionCellForSkeleton: ((UICollectionViewCell, IndexPath) -> Void)?
+    /// Collection views only: headers and footers of the overlay
+    var supplementaryViews: [SkeletonSupplementaryRegistration] = []
+    /// Collection views only: called on each skeleton header / footer before it's skeletonized
+    var prepareSupplementaryViewForSkeleton: ((UICollectionReusableView, IndexPath) -> Void)?
+}
+
+/// Header or footer of a collection view overlay.
+public struct SkeletonSupplementaryRegistration {
+    enum Source {
+        case viewClass(AnyClass?)
+        case nib(UINib?)
+    }
+
+    let kind: String
+    let source: Source
+    let identifier: String
+
+    /// A section header (`UICollectionView.elementKindSectionHeader`) made from a class
+    public static func header(_ viewClass: AnyClass?, identifier: String) -> SkeletonSupplementaryRegistration {
+        SkeletonSupplementaryRegistration(kind: UICollectionView.elementKindSectionHeader, source: .viewClass(viewClass), identifier: identifier)
+    }
+
+    /// A section header made from a nib
+    public static func header(_ nib: UINib?, identifier: String) -> SkeletonSupplementaryRegistration {
+        SkeletonSupplementaryRegistration(kind: UICollectionView.elementKindSectionHeader, source: .nib(nib), identifier: identifier)
+    }
+
+    /// A section footer (`UICollectionView.elementKindSectionFooter`) made from a class
+    public static func footer(_ viewClass: AnyClass?, identifier: String) -> SkeletonSupplementaryRegistration {
+        SkeletonSupplementaryRegistration(kind: UICollectionView.elementKindSectionFooter, source: .viewClass(viewClass), identifier: identifier)
+    }
+
+    /// A section footer made from a nib
+    public static func footer(_ nib: UINib?, identifier: String) -> SkeletonSupplementaryRegistration {
+        SkeletonSupplementaryRegistration(kind: UICollectionView.elementKindSectionFooter, source: .nib(nib), identifier: identifier)
+    }
+}
+
+/// Debug-only warning, so a missing `registerSkeletonCell` doesn't silently fall back to the dummy data source
+func skeletonDebugWarning(_ message: String) {
+    #if DEBUG
+    print("⚠️ [SkeletonView] \(message)")
+    #endif
 }
 
 enum DiffableOverlayAssociatedKeys {
@@ -342,11 +389,22 @@ extension UICollectionView {
 
     func addSkeletonOverlayIfNeeded() -> Bool {
         guard !isSkeletonOverlayInstalled,
-              isDiffableDataSource(dataSource, className: "UICollectionViewDiffableDataSource"),
-              let registration = skeletonCellRegistration,
-              let layout = makeSkeletonOverlayLayout() else {
+              isDiffableDataSource(dataSource, className: "UICollectionViewDiffableDataSource") else {
             return false
         }
+        guard let registration = skeletonCellRegistration else {
+            skeletonDebugWarning("\(type(of: self)) uses a diffable data source but registerSkeletonCell(...) was not called: the skeleton falls back to the dummy data source, which conflicts with apply(_:).")
+            return false
+        }
+        let newLayout: UICollectionViewLayout?
+        if let makeOverlayLayout = registration.makeOverlayLayout {
+            newLayout = makeOverlayLayout(collectionViewLayout)
+            if newLayout == nil { skeletonDebugWarning("makeOverlayLayout returned nil: no skeleton overlay.") }
+        } else {
+            newLayout = makeSkeletonOverlayLayout()
+            if newLayout == nil { skeletonDebugWarning("The layout can't be copied for the overlay: pass makeOverlayLayout to registerSkeletonCell.") }
+        }
+        guard let layout = newLayout else { return false }
 
         let overlay: SkeletonOverlayCollectionView
         if let existingOverlay = skeletonOverlay as? SkeletonOverlayCollectionView {
@@ -362,6 +420,20 @@ extension UICollectionView {
             overlay.register(nib, forCellWithReuseIdentifier: registration.identifier)
         case .cellClasses:
             break // only registered on table views
+        }
+        for supplementary in registration.supplementaryViews {
+            switch supplementary.source {
+            case .viewClass(let viewClass):
+                overlay.register(viewClass, forSupplementaryViewOfKind: supplementary.kind, withReuseIdentifier: supplementary.identifier)
+            case .nib(let nib):
+                overlay.register(nib, forSupplementaryViewOfKind: supplementary.kind, withReuseIdentifier: supplementary.identifier)
+            }
+        }
+
+        if registration.numberOfItems == UICollectionView.automaticNumberOfSkeletonItems,
+           registration.makeOverlayLayout != nil,
+           !((delegate as? UICollectionViewDelegateFlowLayout)?.responds(to: #selector(UICollectionViewDelegateFlowLayout.collectionView(_:layout:sizeForItemAt:))) ?? false) {
+            skeletonDebugWarning("numberOfItems is automatic but the delegate has no sizeForItemAt: the count is computed from itemSize and may be wrong. Pass numberOfItems.")
         }
 
         let overlayDataSource = SkeletonOverlayCollectionViewDataSource(registration: registration)
@@ -422,6 +494,18 @@ final class SkeletonOverlayCollectionViewDataSource: NSObject, SkeletonCollectio
     func collectionSkeletonView(_ skeletonView: UICollectionView, cellIdentifierForItemAt indexPath: IndexPath) -> ReusableCellIdentifier {
         registration.identifier
     }
+
+    func collectionSkeletonView(_ skeletonView: UICollectionView, supplementaryViewIdentifierOfKind kind: String, at indexPath: IndexPath) -> ReusableCellIdentifier? {
+        registration.supplementaryViews.first { $0.kind == kind }?.identifier
+    }
+
+    func collectionSkeletonView(_ skeletonView: UICollectionView, prepareCellForSkeleton cell: UICollectionViewCell, at indexPath: IndexPath) {
+        registration.prepareCollectionCellForSkeleton?(cell, indexPath)
+    }
+
+    func collectionSkeletonView(_ skeletonView: UICollectionView, prepareViewForSkeleton view: UICollectionReusableView, at indexPath: IndexPath) {
+        registration.prepareSupplementaryViewForSkeleton?(view, indexPath)
+    }
 }
 
 extension UICollectionView {
@@ -473,6 +557,18 @@ final class SkeletonOverlayFlowLayoutDelegate: NSObject, UICollectionViewDelegat
     func collectionView(_ collectionView: UICollectionView, layout collectionViewLayout: UICollectionViewLayout, sizeForItemAt indexPath: IndexPath) -> CGSize {
         originalDelegate?.collectionView?(collectionView, layout: collectionViewLayout, sizeForItemAt: indexPath)
             ?? (collectionViewLayout as? UICollectionViewFlowLayout)?.itemSize
+            ?? .zero
+    }
+
+    func collectionView(_ collectionView: UICollectionView, layout collectionViewLayout: UICollectionViewLayout, referenceSizeForHeaderInSection section: Int) -> CGSize {
+        originalDelegate?.collectionView?(collectionView, layout: collectionViewLayout, referenceSizeForHeaderInSection: section)
+            ?? (collectionViewLayout as? UICollectionViewFlowLayout)?.headerReferenceSize
+            ?? .zero
+    }
+
+    func collectionView(_ collectionView: UICollectionView, layout collectionViewLayout: UICollectionViewLayout, referenceSizeForFooterInSection section: Int) -> CGSize {
+        originalDelegate?.collectionView?(collectionView, layout: collectionViewLayout, referenceSizeForFooterInSection: section)
+            ?? (collectionViewLayout as? UICollectionViewFlowLayout)?.footerReferenceSize
             ?? .zero
     }
 

@@ -34,6 +34,11 @@ extension UITableView: CollectionSkeleton {
     
     func addDummyDataSource() {
         if addSkeletonOverlayIfNeeded() { return }
+        if !isSkeletonOverlayInstalled,
+           skeletonCellRegistration == nil,
+           isDiffableDataSource(dataSource, className: "UITableViewDiffableDataSource") {
+            skeletonDebugWarning("UITableView uses a diffable data source but registerSkeletonCell(...) was not called: the skeleton falls back to the dummy data source, which conflicts with apply(_:).")
+        }
         guard let originalDataSource = self.dataSource as? SkeletonTableViewDataSource,
             !(originalDataSource is SkeletonCollectionDataSource)
             else { return }
