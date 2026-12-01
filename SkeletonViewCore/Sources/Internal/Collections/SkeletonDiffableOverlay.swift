@@ -218,7 +218,9 @@ final class SkeletonOverlayCollectionView: UICollectionView {
         guard sk.isSkeletonActive, !isLayingOutSkeleton else { return }
         isLayingOutSkeleton = true
         defer { isLayingOutSkeleton = false }
-        visibleCells.forEach {
+        let supplementaryViews = [UICollectionView.elementKindSectionHeader, UICollectionView.elementKindSectionFooter]
+            .flatMap { visibleSupplementaryViews(ofKind: $0) }
+        (visibleCells + supplementaryViews as [UIView]).forEach {
             $0.layoutIfNeeded()
             $0.layoutSkeletonIfNeeded()
         }
